@@ -743,7 +743,7 @@ angular.module('client').controller('clientController', ['$scope', '$routeParams
      */
     var FULLSCREEN_MENU_ACTION = {
         name      : 'CLIENT.ACTION_FULLSCREEN',
-        classname : 'fullscreen action',
+        className : 'fullscreen action',
         callback  : function fullscreen() {
             
             guacFullscreen.toggleFullscreenMode();
@@ -781,8 +781,17 @@ angular.module('client').controller('clientController', ['$scope', '$routeParams
         if (secondaryMonitorsAllowed < 1 || !guacManageMonitor.supported())
             return false;
 
-        // Disable button when the limit is reached (still visible)
-        $scope.disableAddMonitor = guacManageMonitor.monitorLimitReached();
+        // Disable button when the limit is reached or the connection is not
+        // established (still visible)
+        $scope.monitorLimitReached = guacManageMonitor.monitorLimitReached();
+        $scope.disableAddMonitor = $scope.monitorLimitReached
+                || $scope.focusedClient.clientState.connectionState !== 'CONNECTED';
+
+        // Values for the open-screens status line
+        $scope.monitorStatus = {
+            OPEN : guacManageMonitor.getMonitorCount() - 1,
+            MAX  : guacManageMonitor.getMaxSecondaryMonitors()
+        };
 
         return true;
         
@@ -804,8 +813,11 @@ angular.module('client').controller('clientController', ['$scope', '$routeParams
         if (guacManageMonitor.monitorLimitReached())
             return;
 
-        // Add or remove additional monitor
-        guacManageMonitor.addMonitor();
+        // Open the additional monitor. If the browser refused to open the
+        // window, keep the menu open and explain why.
+        $scope.addMonitorBlocked = !guacManageMonitor.addMonitor();
+        if ($scope.addMonitorBlocked)
+            return;
 
         // Close menu
         $scope.menu.shown = false;

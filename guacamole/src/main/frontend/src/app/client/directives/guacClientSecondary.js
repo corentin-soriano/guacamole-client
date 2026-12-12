@@ -50,6 +50,7 @@ angular.module('client').directive('guacClientSecondary', [function guacClient()
         const $window           = $injector.get('$window');
         const clipboardService  = $injector.get('clipboardService');
         const guacManageMonitor = $injector.get('guacManageMonitor');
+        const $timeout          = $injector.get('$timeout');
 
         /**
          * The current Guacamole client instance.
@@ -123,30 +124,93 @@ angular.module('client').directive('guacClientSecondary', [function guacClient()
             return false;
         };
 
+        /**
+         * Promise representing the pending resize timeout.
+         */
+        let resizePromise = null;
+
+        /**
+         * Timestamp (in milliseconds) before which outbound resize requests are
+         * suppressed because the display was just resized by the server. Element
+         * resizes during this window are echoes of that remote resize rather than
+         * genuine user intent; forwarding them back produces a resize feedback
+         * loop that prevents the (combined) display from ever settling.
+         *
+         * @type Number
+         */
+        let suppressSendUntil = 0;
+
+        /**
+         * Scales the display so that this monitor's region fits the window.
+         * The size requested from the server is in device pixels (CSS size
+         * multiplied by devicePixelRatio), so without scaling the display
+         * would overflow the window on high-DPI screens.
+         */
+        const fitDisplay = function fitDisplay() {
+            const width  = display.getWidth();
+            const height = display.getHeight();
+            if (!width || !height || !main.offsetWidth || !main.offsetHeight)
+                return;
+            display.scale(Math.min(main.offsetWidth / width,
+                    main.offsetHeight / height));
+        };
+
+        // Suppress the resize echo produced when the server resizes this display
+        display.onresize = function displayResized() {
+            suppressSendUntil = Date.now() + 700;
+            fitDisplay();
+        };
+
         // Adjust the display scaling according to the window size.
         $scope.mainElementResized = function mainElementResized() {
 
-            const pixelDensity = $window.devicePixelRatio ?? 1;
-            const width  = main.offsetWidth  * pixelDensity;
-            const height = main.offsetHeight * pixelDensity;
-            const top    = window.screenY;
-            const left   = window.screenX;
+            if (resizePromise) {
+                $timeout.cancel(resizePromise);
+            }
 
-            const size = {
-                width: width,
-                height: height,
-                top: top,
-                left: left,
-                monitorId: guacManageMonitor.monitorId,
-            };
+            resizePromise = $timeout(function() {
+                if (!main.offsetWidth || !main.offsetHeight)
+                    return;
 
-            // Send resize event to main window
-            guacManageMonitor.pushBroadcastMessage('size', size);
+                // Keep the current display fitted while the new size is
+                // negotiated
+                fitDisplay();
+
+                // Ignore element-resize echoes triggered by a recent remote
+                // display resize; re-check once the window has elapsed so a
+                // genuine pending resize is not lost.
+                const now = Date.now();
+                if (now < suppressSendUntil) {
+                    resizePromise = $timeout($scope.mainElementResized,
+                            suppressSendUntil - now);
+                    return;
+                }
+
+                const pixelDensity = $window.devicePixelRatio ?? 1;
+                const width  = main.offsetWidth  * pixelDensity;
+                const height = main.offsetHeight * pixelDensity;
+                const top    = window.screenY;
+                const left   = window.screenX;
+
+                const size = {
+                    width: width,
+                    height: height,
+                    top: top,
+                    left: left,
+                    monitorId: guacManageMonitor.monitorId,
+                };
+
+                // Send resize event to main window
+                guacManageMonitor.pushBroadcastMessage('size', size);
+            }, 250);
 
             // Remove scrollbars
-            document.querySelector('.client-main').style.overflow = 'hidden';
+            const clientMain = document.querySelector('.client-main');
+            if (clientMain) {
+                clientMain.style.overflow = 'hidden';
+            }
 
-        }
+        };
 
         // Ready for resize
         $scope.mainElementResized();
@@ -198,8 +262,13 @@ angular.module('client').directive('guacClientSecondary', [function guacClient()
             // Ensure software cursor is shown
             display.showCursor(true);
 
+            // Translate from CSS pixels to display units
+            const scale = display.getScale() || 1;
+            const x = Math.floor(e.state.x / scale);
+            const y = Math.floor(e.state.y / scale);
+
             // Update client-side cursor
-            display.moveCursor(e.state.x, e.state.y);
+            display.moveCursor(x, y);
 
             // Click on actual display instead of the first
             const displayOffsetX = guacManageMonitor.getOffsetX();
@@ -211,8 +280,8 @@ angular.module('client').directive('guacClientSecondary', [function guacClient()
             mouseState.left = e.state.left;
             mouseState.middle = e.state.middle;
             mouseState.right = e.state.right;
-            mouseState.x = e.state.x + displayOffsetX;
-            mouseState.y = e.state.y + displayOffsetY;
+            mouseState.x = x + displayOffsetX;
+            mouseState.y = y + displayOffsetY;
             mouseState.offsedProcessed = true;
 
             // Send mouse state to main window
@@ -234,6 +303,16 @@ angular.module('client').directive('guacClientSecondary', [function guacClient()
         keyboard.onkeyup = function (keysym) {
             guacManageMonitor.pushBroadcastMessage('keyup', keysym);
         };
+
+        // Release any held keys when this window loses focus, otherwise a
+        // modifier held while switching windows stays pressed remotely
+        const releaseKeys = function releaseKeys() {
+            keyboard.reset();
+        };
+        $window.addEventListener('blur', releaseKeys);
+        $scope.$on('$destroy', function removeBlurListener() {
+            $window.removeEventListener('blur', releaseKeys);
+        });
 
     }];
 
