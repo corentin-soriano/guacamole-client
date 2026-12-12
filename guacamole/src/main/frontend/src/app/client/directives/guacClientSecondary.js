@@ -123,8 +123,29 @@ angular.module('client').directive('guacClientSecondary', [function guacClient()
             return false;
         };
 
+        /**
+         * Scales the display so that this monitor's region fits the window.
+         * The size requested from the server is in device pixels (CSS size
+         * multiplied by devicePixelRatio), so without scaling the display
+         * would overflow the window on high-DPI screens.
+         */
+        const fitDisplay = function fitDisplay() {
+            const width  = display.getWidth();
+            const height = display.getHeight();
+            if (!width || !height || !main.offsetWidth || !main.offsetHeight)
+                return;
+            display.scale(Math.min(main.offsetWidth / width,
+                    main.offsetHeight / height));
+        };
+
+        // Refit whenever the server resizes this display
+        display.onresize = fitDisplay;
+
         // Adjust the display scaling according to the window size.
         $scope.mainElementResized = function mainElementResized() {
+
+            // Keep the current display fitted while the new size is negotiated
+            fitDisplay();
 
             const pixelDensity = $window.devicePixelRatio ?? 1;
             const width  = main.offsetWidth  * pixelDensity;
@@ -198,8 +219,13 @@ angular.module('client').directive('guacClientSecondary', [function guacClient()
             // Ensure software cursor is shown
             display.showCursor(true);
 
+            // Translate from CSS pixels to display units
+            const scale = display.getScale() || 1;
+            const x = Math.floor(e.state.x / scale);
+            const y = Math.floor(e.state.y / scale);
+
             // Update client-side cursor
-            display.moveCursor(e.state.x, e.state.y);
+            display.moveCursor(x, y);
 
             // Click on actual display instead of the first
             const displayOffsetX = guacManageMonitor.getOffsetX();
@@ -211,8 +237,8 @@ angular.module('client').directive('guacClientSecondary', [function guacClient()
             mouseState.left = e.state.left;
             mouseState.middle = e.state.middle;
             mouseState.right = e.state.right;
-            mouseState.x = e.state.x + displayOffsetX;
-            mouseState.y = e.state.y + displayOffsetY;
+            mouseState.x = x + displayOffsetX;
+            mouseState.y = y + displayOffsetY;
             mouseState.offsedProcessed = true;
 
             // Send mouse state to main window
@@ -234,6 +260,16 @@ angular.module('client').directive('guacClientSecondary', [function guacClient()
         keyboard.onkeyup = function (keysym) {
             guacManageMonitor.pushBroadcastMessage('keyup', keysym);
         };
+
+        // Release any held keys when this window loses focus, otherwise a
+        // modifier held while switching windows stays pressed remotely
+        const releaseKeys = function releaseKeys() {
+            keyboard.reset();
+        };
+        $window.addEventListener('blur', releaseKeys);
+        $scope.$on('$destroy', function removeBlurListener() {
+            $window.removeEventListener('blur', releaseKeys);
+        });
 
     }];
 
