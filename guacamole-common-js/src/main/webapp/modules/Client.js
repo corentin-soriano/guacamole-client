@@ -1102,8 +1102,24 @@ Guacamole.Client = function(tunnel) {
 
         "multimon-layout": function multimonLayout(layer, value) {
 
-            if (guac_client.onmultimonlayout)
-                guac_client.onmultimonlayout(JSON.parse(value));
+            if (!guac_client.onmultimonlayout)
+                return;
+
+            // A layout that is not valid JSON must not throw out of the
+            // instruction handler and tear down the client, so it is ignored.
+            // Anything that is not an object is ignored as well; per-field
+            // validation is left to the handler, whose own errors are not
+            // caught here.
+            var layout;
+            try {
+                layout = JSON.parse(value);
+            }
+            catch (e) {
+                return;
+            }
+
+            if (layout && typeof layout === 'object')
+                guac_client.onmultimonlayout(layout);
 
         }
 
@@ -1756,7 +1772,7 @@ Guacamole.Client = function(tunnel) {
             const offsetY = parseInt(parameters[0]) === 0 ? guac_client.offsetY : 0;
 
             const layer = getLayer(parseInt(parameters[0]));
-            const x = parseInt(parameters[0]) - offsetX;
+            const x = parseInt(parameters[1]) - offsetX;
             const y = parseInt(parameters[2]) - offsetY;
 
             display.moveTo(layer, x, y);

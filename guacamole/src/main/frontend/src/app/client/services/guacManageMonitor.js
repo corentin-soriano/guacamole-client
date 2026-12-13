@@ -25,6 +25,7 @@ angular.module('client').factory('guacManageMonitor', ['$injector',
 
     // Required services
     const $window        = $injector.get('$window');
+    const $rootScope     = $injector.get('$rootScope');
     const guacFullscreen = $injector.get('guacFullscreen');
 
     /**
@@ -63,6 +64,41 @@ angular.module('client').factory('guacManageMonitor', ['$injector',
     let broadcast = null;
 
     /**
+     * Handle for the recurring window-position poll started by init(), retained
+     * so it can be cleared before a re-init or on window unload. Without this,
+     * each init() (e.g. on reconnect within the same SPA session, with no page
+     * reload) would start an additional, never-cleared 1 Hz timer.
+     *
+     * @type {?Number}
+     */
+    let positionInterval = null;
+
+    /**
+     * Upper bounds on monitor geometry accepted from a guacd layout.
+     * A finite-but-enormous width/height/area would otherwise be applied
+     * verbatim to the display surface, exhausting browser memory. 32768 px per
+     * side and ~268 Mpx of area comfortably covers real multi-monitor desktops
+     * while rejecting abusive values; offsets are bounded to a large but finite
+     * span.
+     *
+     * @type {!Number}
+     */
+    const MAX_MONITOR_DIMENSION = 32768;
+    const MAX_MONITOR_AREA      = 32768 * 8192; // ~268 megapixels
+    const MAX_MONITOR_OFFSET    = 131072;
+
+    /**
+     * Hard ceiling on the number of secondary monitors, applied on top of the
+     * connection's `secondary-monitors` parameter so an out-of-range value
+     * cannot request an unbounded number of windows. RDP display layouts
+     * allow at most 16 monitors, so no protocol can use more than 15
+     * secondaries; the server enforces its own, possibly lower, limit.
+     *
+     * @type {!Number}
+     */
+    const MAX_SECONDARY_MONITORS = 15;
+
+    /**
      * A per-connection identifier used to namespace the broadcast channel and
      * to tag/validate messages. All windows belonging to the SAME connection
      * share this id; windows of other connections do not. This isolates
@@ -75,15 +111,39 @@ angular.module('client').factory('guacManageMonitor', ['$injector',
     let channelId = null;
 
     /**
-     * Generates a new, hard-to-guess per-connection channel identifier.
+     * Whether a cryptographically secure random source is available. The
+     * channel identifier isolates a connection's multi-monitor traffic from any
+     * other same-origin sender, so it must be unguessable; multi-monitor is
+     * disabled outright rather than falling back to a predictable id.
      *
-     * @returns {String}
-     *     A unique channel identifier.
+     * @returns {boolean}
+     *     true if crypto.randomUUID or crypto.getRandomValues is available.
+     */
+    function hasSecureRandom() {
+        return !!(window.crypto
+            && (window.crypto.randomUUID || window.crypto.getRandomValues));
+    }
+
+    /**
+     * Generates a new, hard-to-guess per-connection channel identifier using a
+     * cryptographically secure source. Returns null if no secure source is
+     * available (in which case multi-monitor is unsupported - see
+     * hasSecureRandom / supported); a predictable Math.random() id is never
+     * used for this security-relevant value.
+     *
+     * @returns {?String}
+     *     A unique channel identifier, or null if no secure RNG is available.
      */
     function generateChannelId() {
         if (window.crypto && window.crypto.randomUUID)
             return window.crypto.randomUUID();
-        return 'c' + Date.now() + '-' + Math.floor(Math.random() * 1e9);
+        if (window.crypto && window.crypto.getRandomValues) {
+            const bytes = new Uint8Array(16);
+            window.crypto.getRandomValues(bytes);
+            return 'c' + Array.from(bytes,
+                    b => b.toString(16).padStart(2, '0')).join('');
+        }
+        return null;
     }
 
     /**
@@ -121,6 +181,69 @@ angular.module('client').factory('guacManageMonitor', ['$injector',
         rendered: {},
     };
 
+    /**
+     * How long, in milliseconds, a monitor may be missing from the layout
+     * reported by the server before its window is closed. While the remote
+     * desktop reconfigures its monitors, a layout can briefly omit a monitor
+     * that is still being set up; a monitor the remote desktop never creates
+     * is closed once this period has passed, even if no further layout
+     * update arrives.
+     *
+     * @type Number
+     */
+    const MISSING_MONITOR_GRACE_PERIOD = 5000;
+
+    /**
+     * How long, in milliseconds, a newly requested monitor may take to appear
+     * in the layout reported by the server before its window is closed. The
+     * server may refuse a monitor (for example because the combined desktop
+     * would be too large), in which case no layout including it ever arrives.
+     *
+     * @type Number
+     */
+    const NEW_MONITOR_GRACE_PERIOD = 10000;
+
+    /**
+     * Pending timers which close a monitor missing from the reported layout,
+     * by monitor id.
+     *
+     * @type Object.<String, Number>
+     */
+    const missingMonitorTimers = {};
+
+    /**
+     * Schedules the close of a monitor that is missing from the reported
+     * layout, unless a close is already pending for it.
+     *
+     * @param {String|Number} monitorId
+     *     The id of the monitor.
+     *
+     * @param {Number} delay
+     *     How long, in milliseconds, to wait before closing the monitor.
+     */
+    function scheduleMissingMonitorClose(monitorId, delay) {
+        if (!missingMonitorTimers[monitorId])
+            missingMonitorTimers[monitorId] = $window.setTimeout(
+                function closeMissingMonitor() {
+                    delete missingMonitorTimers[monitorId];
+                    service.closeMonitor(monitorId);
+                }, delay);
+    }
+
+    /**
+     * Cancels the pending close of a monitor that was missing from the
+     * reported layout, if any.
+     *
+     * @param {String|Number} monitorId
+     *     The id of the monitor.
+     */
+    function cancelMissingMonitorClose(monitorId) {
+        if (missingMonitorTimers[monitorId]) {
+            $window.clearTimeout(missingMonitorTimers[monitorId]);
+            delete missingMonitorTimers[monitorId];
+        }
+    }
+
     const service = {};
 
     /**
@@ -147,9 +270,12 @@ angular.module('client').factory('guacManageMonitor', ['$injector',
         // Change the monitor type
         if (type) monitorType = type;
 
-        // Establish the per-connection channel id (generated by the primary,
-        // inherited by secondaries) so only windows of the same connection
-        // share a broadcast channel.
+        // Establish the per-connection channel id. Secondaries inherit their
+        // primary's id (passed via the opener URL); a primary reuses its id
+        // across re-init so already-open secondary windows stay linked, and
+        // otherwise mints a fresh id. Isolation comes from the unguessable,
+        // cryptographically-random id combined with the same-origin nature of
+        // BroadcastChannel, not from rotating the id.
         channelId = id || channelId || generateChannelId();
 
         if (monitorType == "primary") {
@@ -158,9 +284,15 @@ angular.module('client').factory('guacManageMonitor', ['$injector',
             }
         }
 
-        // Create broadcast if supported
+        // Create broadcast if supported (requires BroadcastChannel and a secure
+        // RNG for the channel id)
         if (!service.supported())
             return;
+
+        // Close any channel opened by a previous init() so its message handler
+        // does not outlive this one.
+        if (broadcast)
+            broadcast.close();
 
         // Namespace the channel per connection so data is never mixed between
         // multiple concurrent connections in the same browser origin.
@@ -182,8 +314,11 @@ angular.module('client').factory('guacManageMonitor', ['$injector',
         };
 
         // Check the window position every second and send a resize event if it
-        // has changed
-        setInterval(() => updatePosition(), 1000);
+        // has changed. Clear any prior interval first so repeated init() calls
+        // (e.g. reconnect) do not accumulate timers.
+        if (positionInterval)
+            clearInterval(positionInterval);
+        positionInterval = setInterval(() => updatePosition(), 1000);
 
     };
 
@@ -194,7 +329,11 @@ angular.module('client').factory('guacManageMonitor', ['$injector',
      *     The maximum number of secondary monitors allowed.
      */
     service.setMaxSecondaryMonitors = function setMaxSecondaryMonitors(amount) {
-        maxSecondaryMonitors = amount;
+        // Clamp to a sane range: a non-numeric (e.g. NaN from parseInt)
+        // or out-of-range `secondary-monitors` value must not be trusted to
+        // request an unbounded number of monitor windows.
+        const requested = Number.isFinite(amount) ? amount : 0;
+        maxSecondaryMonitors = Math.max(0, Math.min(requested, MAX_SECONDARY_MONITORS));
     }
 
     /**
@@ -214,10 +353,13 @@ angular.module('client').factory('guacManageMonitor', ['$injector',
     };
 
     /**
-     * Check if the browser supports the BroadcastChannel API.
+     * Check if multi-monitor is supported: the browser must provide the
+     * BroadcastChannel API and a cryptographically secure RNG for the channel
+     * id. Without a secure RNG, multi-monitor is disabled rather than
+     * isolating connections with a guessable channel name.
      *
      * @returns {boolean}
-     *     true if the BroadcastChannel API is supported, false otherwise.
+     *     true if multi-monitor is supported, false otherwise.
      */
     service.supported = function supported() {
 
@@ -226,8 +368,59 @@ angular.module('client').factory('guacManageMonitor', ['$injector',
             return false;
         }
 
+        if (!hasSecureRandom()) {
+            console.warn("Multi-monitor disabled: no secure random source "
+                    + "available for channel isolation.");
+            return false;
+        }
+
         return true;
     }
+
+    // Shape checks for broadcast messages. Every side effect that forwards
+    // data to guacd (input/resize) or invokes client.runHandler first checks
+    // that the message has the expected types and ranges, in addition to the
+    // _cid tag, so that a stray or malformed message on the channel is
+    // ignored rather than acted on. These are not a security boundary: any
+    // script running in this origin can already control the session.
+
+    const isFiniteNum   = v => typeof v === 'number' && Number.isFinite(v);
+    const isPlainObject = v => !!v && typeof v === 'object' && !Array.isArray(v);
+
+    // A monitor id is a small non-negative integer (also accepted as a numeric
+    // string, since ids are used as object keys elsewhere).
+    const isValidMonitorId = v =>
+        (isFiniteNum(v) && v >= 0 && Number.isInteger(v))
+        || (typeof v === 'string' && /^\d{1,9}$/.test(v));
+
+    // A size payload must carry finite, non-negative dimensions and a valid
+    // monitor id; offsets, when present, must be finite.
+    const isValidSize = s => isPlainObject(s)
+        && isFiniteNum(s.width)  && s.width  >= 0
+        && isFiniteNum(s.height) && s.height >= 0
+        && isValidMonitorId(s.monitorId)
+        && (s.top  === undefined || isFiniteNum(s.top))
+        && (s.left === undefined || isFiniteNum(s.left));
+
+    // A mouse state must at least carry finite coordinates.
+    const isValidMouseState = m => isPlainObject(m)
+        && isFiniteNum(m.x) && isFiniteNum(m.y);
+
+    // A keysym is a finite non-negative integer.
+    const isValidKeysym = k => isFiniteNum(k) && k >= 0 && Number.isInteger(k);
+
+    // A display handler must name a short string opcode and carry an array of
+    // parameters. Any instruction the primary receives may be relayed, so the
+    // opcode itself is not restricted.
+    const isValidHandler = h => isPlainObject(h)
+        && typeof h.opcode === 'string' && h.opcode.length > 0 && h.opcode.length <= 32
+        && Array.isArray(h.parameters);
+
+    // Monitor information sent by the primary must carry the three maps the
+    // secondary reads from.
+    const isValidMonitorsInfos = i => isPlainObject(i)
+        && isPlainObject(i.map) && isPlainObject(i.details)
+        && isPlainObject(i.rendered);
 
     /**
      * Handlers for instructions received on broadcast channel.
@@ -236,47 +429,54 @@ angular.module('client').factory('guacManageMonitor', ['$injector',
 
         "primary": function primary(message) {
 
+            const data = message.data;
+            if (!isPlainObject(data))
+                return;
+
             // Send size event to guacd
-            if (message.data.size)
-                service.sendSize(client, message.data.size);
+            if (data.size && isValidSize(data.size))
+                service.sendSize(client, data.size);
 
             // Mouse state changed on secondary screen
-            if (message.data.mouseState)
-                client.sendMouseState(message.data.mouseState);
+            if (data.mouseState && isValidMouseState(data.mouseState))
+                client.sendMouseState(data.mouseState);
 
             // Key down on secondary screen
-            if (message.data.keydown)
-                client.sendKeyEvent(1, message.data.keydown);
+            if (data.keydown !== undefined && isValidKeysym(data.keydown))
+                client.sendKeyEvent(1, data.keydown);
 
             // Key up on secondary screen
-            if (message.data.keyup)
-                client.sendKeyEvent(0, message.data.keyup);
+            if (data.keyup !== undefined && isValidKeysym(data.keyup))
+                client.sendKeyEvent(0, data.keyup);
 
             // Additional window unloaded
-            if (message.data.monitorClose)
-                service.closeMonitor(message.data.monitorClose);
+            if (data.monitorClose !== undefined && isValidMonitorId(data.monitorClose))
+                service.closeMonitor(data.monitorClose);
 
             // CTRL+ALT+SHIFT pressed on secondary window
-            if (message.data.guacMenu && service.menuShown)
+            if (data.guacMenu && service.menuShown)
                 service.menuShown();
 
         },
 
         "secondary": function secondaryMonitor(message) {
-            
+
+            const data = message.data;
+            if (!isPlainObject(data))
+                return;
+
             // Run the client handler to draw display
-            if (message.data.handler)
-                client.runHandler(message.data.handler.opcode,
-                                  message.data.handler.parameters);
+            if (data.handler && isValidHandler(data.handler))
+                client.runHandler(data.handler.opcode, data.handler.parameters);
 
-            if (message.data.monitorsInfos)
-                monitorsInfos = message.data.monitorsInfos;
+            if (isValidMonitorsInfos(data.monitorsInfos))
+                monitorsInfos = data.monitorsInfos;
 
-            // Full screen mode instructions
-            if (message.data.fullscreen !== undefined) {
+            // Full screen mode instructions (must be an explicit boolean)
+            if (typeof data.fullscreen === 'boolean') {
 
                 // setFullscreenMode require explicit user action
-                if (message.data.fullscreen) {
+                if (data.fullscreen) {
                     if (service.openConsentButton) service.openConsentButton();
                 }
 
@@ -345,27 +545,53 @@ angular.module('client').factory('guacManageMonitor', ['$injector',
             _cid: channelId
         };
 
-        // Send message on the broadcast channel
-        broadcast.postMessage(message);
+        // Send message on the broadcast channel, unless it has already been
+        // closed (the window is being unloaded)
+        if (broadcast)
+            broadcast.postMessage(message);
 
     };
 
     /**
+     * Get the maximum number of secondary monitors allowed.
+     *
+     * @returns {!number}
+     *     The maximum number of secondary monitors allowed.
+     */
+    service.getMaxSecondaryMonitors = function getMaxSecondaryMonitors() {
+        return maxSecondaryMonitors;
+    };
+
+    /**
      * Open an additional monitor window.
+     *
+     * @returns {!boolean}
+     *     true if the window was opened, false if the browser refused to
+     *     open it (for example because pop-ups are blocked).
      */
     service.addMonitor = function addMonitor() {
 
         // New monitor id
-        lastMonitorId++;
+        const monitorId = lastMonitorId + 1;
 
         // New window parameters. The channel id is carried in the URL so the
         // secondary window joins this connection's channel (and no other).
-        const windowUrl  = './#/secondaryMonitor/' + lastMonitorId + '/' + channelId;
-        const windowId   = 'monitor' + lastMonitorId;
+        // The window name is also scoped to the channel, so that monitor
+        // windows of two connections open in the same browser do not replace
+        // each other.
+        const windowUrl  = './#/secondaryMonitor/' + monitorId + '/' + channelId;
+        const windowId   = 'monitor-' + channelId + '-' + monitorId;
         const windowSize = 'width=800,height=600';
 
-        // Open new window
-        monitors[lastMonitorId] = $window.open(windowUrl, windowId, windowSize);
+        // Open new window. A blocked pop-up yields null, and must not take a
+        // monitor slot.
+        const monitorWindow = $window.open(windowUrl, windowId, windowSize);
+        if (!monitorWindow)
+            return false;
+
+        lastMonitorId = monitorId;
+        monitors[monitorId] = monitorWindow;
+        return true;
 
     };
 
@@ -381,6 +607,8 @@ angular.module('client').factory('guacManageMonitor', ['$injector',
         if (!monitors[monitorId])
             return;
 
+        cancelMissingMonitorClose(monitorId);
+
         // Close monitor
         if (!monitors[monitorId].closed)
             monitors[monitorId].close();
@@ -395,6 +623,11 @@ angular.module('client').factory('guacManageMonitor', ['$injector',
             top: 0,
             monitorId: monitorId,
         });
+
+        // The close may come from outside a digest (the window was closed by
+        // the user, or the monitor vanished from the layout); refresh the
+        // menu so the monitor count and add button reflect it
+        $rootScope.$evalAsync();
 
     }
 
@@ -446,8 +679,18 @@ angular.module('client').factory('guacManageMonitor', ['$injector',
             requestedClient.sendSize(0, 0, monitorPosition, 0);
 
         // Send new size to guacd
-        else
+        else {
+
+            // A new secondary monitor must appear in the layout reported by
+            // the server, which may refuse it
+            if (monitors[size.monitorId]
+                    && !monitorsInfos.rendered[size.monitorId])
+                scheduleMissingMonitorClose(size.monitorId,
+                        NEW_MONITOR_GRACE_PERIOD);
+
             sendAllSizes(requestedClient);
+
+        }
 
         // Push informations to all monitors
         service.pushBroadcastMessage('monitorsInfos', monitorsInfos);
@@ -455,31 +698,19 @@ angular.module('client').factory('guacManageMonitor', ['$injector',
     }
 
     /**
-     * Get the X offset of the current monitor. The X offset is the
-     * total width of all previous monitors.
+     * Get the X offset of the current monitor. The monitor displayed on the
+     * leftmost position (lowest left value) will have an offset of 0 and for
+     * other monitors, the offset is the left value of the monitor minus the left
+     * value of the leftmost monitor (lowest left offset).
+     * This is used to calculate the X offset to draw operations and mouse
+     * events.
      *
      * @return {number}
      *     The X offset of the current monitor, in pixels.
      */
     service.getOffsetX = function getOffsetX() {
-        const monitorId = service.monitorId;
-
-        if (monitorId === 0)
-            return 0;
-    
-        const thisPosition = monitorsInfos.map[monitorId];
-        let offsetX = 0;
-    
-        // Loop through all monitors to add their widths as offset if they
-        // are before the current monitor
-        for (const [id, pos] of Object.entries(monitorsInfos.map)) {
-            if (pos < thisPosition) {
-                const rendered = monitorsInfos.rendered[id];
-                if (rendered?.width) offsetX += rendered.width;
-            }
-        }
-
-        return offsetX;
+        const currentOffset = monitorsInfos.rendered[service.monitorId]?.left ?? 0;
+        return currentOffset - getLowestLeftOffset();
     }
 
     /**
@@ -527,23 +758,41 @@ angular.module('client').factory('guacManageMonitor', ['$injector',
      * top value of the monitor and the top value of the primary monitor.
      * This is used to calculate the Y offset to send to guacd.
      *
-     * @param {number} id
-     *     The id of the monitor.
+     * @param {number|string} id
+     *     The id of the monitor. Ids read back from the keys of
+     *     monitorsInfos.details are strings.
      * @param {number} top
      *     The top value of the monitor.
      *
      * @return {number}
-     *     The top offset of the monitor, in pixels.
+     *     The top offset of the monitor, in device pixels.
      */
     function getTopOffset(id, top) {
 
         const primaryMonitorId = 0;
 
         // If this is the primary monitor, return 0
-        if (id === primaryMonitorId)
+        if (Number(id) === primaryMonitorId)
             return 0;
 
-        return top - Math.abs(monitorsInfos.details[primaryMonitorId].top ?? 0);
+        // The primary's top may be negative (a display above the system's
+        // main display), so it is subtracted as is
+        const offset = top - (monitorsInfos.details[primaryMonitorId]?.top ?? 0);
+
+        // Window positions (screenX/screenY) are in CSS pixels, while the
+        // sizes sent with them are in device pixels
+        return Math.round(offset * getPixelDensity());
+    }
+
+    /**
+     * Get the ratio between device pixels and CSS pixels of this window,
+     * the factor already applied to the monitor sizes sent to guacd.
+     *
+     * @return {number}
+     *     The device pixel ratio, or 1 if unavailable.
+     */
+    function getPixelDensity() {
+        return $window.devicePixelRatio || 1;
     }
 
     /**
@@ -564,6 +813,26 @@ angular.module('client').factory('guacManageMonitor', ['$injector',
         }
 
         return lowestTopValue;
+    }
+
+    /**
+     * Get the lowest left value of all monitors. This is used to calculate the
+     * X offset of the current monitor.
+     *
+     * @return {number}
+     *     The lowest left value of all monitors, in pixels.
+     */
+    function getLowestLeftOffset() {
+        let lowestLeftValue = monitorsInfos.rendered[0]?.left ?? 0;
+
+        // Loop through all monitors to find the leftmost monitor
+        for (const [_, rendered] of Object.entries(monitorsInfos.rendered)) {
+            if (rendered?.left < lowestLeftValue) {
+                lowestLeftValue = rendered.left;
+            }
+        }
+
+        return lowestLeftValue;
     }
 
     /**
@@ -632,6 +901,17 @@ angular.module('client').factory('guacManageMonitor', ['$injector',
      * Trigger a resize event if the window position has changed.
      */
     function updatePosition() {
+
+        // Release monitors whose window is gone without having announced
+        // it (closed while unresponsive, crashed, or killed), so that their
+        // slot and their area of the remote display are freed
+        if (monitorType === "primary") {
+            for (const id of Object.keys(monitors)) {
+                if (monitors[id].closed)
+                    service.closeMonitor(id);
+            }
+        }
+
         if (!positionHasChanged() || !client)
             return;
 
@@ -665,14 +945,37 @@ angular.module('client').factory('guacManageMonitor', ['$injector',
         if (!layout)
             return;
 
+        // Guard the offset/size math against a malformed or compromised layout
+        // from guacd: every geometry field must be a finite number, otherwise
+        // the entry would poison setMonitorSize() and the client offsets with
+        // NaN. Dimensions must additionally be positive (a zero/negative
+        // width or height yields a degenerate surface) and bounded above (an
+        // enormous width/height/area would allocate a huge display surface).
+        // Offsets (top/left) may legitimately be negative for monitors placed
+        // above/left of primary, but are also bounded. An entry that fails
+        // validation is treated as an absent monitor.
+        const isFiniteNumber = value =>
+            typeof value === 'number' && Number.isFinite(value);
+        const inRange = (value, limit) =>
+            isFiniteNumber(value) && Math.abs(value) <= limit;
+        const isValidGeometry = geom => !!geom
+            && isFiniteNumber(geom.width) && geom.width > 0 && geom.width <= MAX_MONITOR_DIMENSION
+            && isFiniteNumber(geom.height) && geom.height > 0 && geom.height <= MAX_MONITOR_DIMENSION
+            && (geom.width * geom.height) <= MAX_MONITOR_AREA
+            && inRange(geom.top, MAX_MONITOR_OFFSET) && inRange(geom.left, MAX_MONITOR_OFFSET);
+
         for (const [id, pos] of Object.entries(monitorsInfos.map)) {
 
-            // If the monitor is not in the layout, it is not known by
-            // guacd anymore, so we close it
-            if (!layout[pos]) {
-                service.closeMonitor(id);
+            // A monitor missing from the layout is closed only if it is still
+            // missing once the grace period has passed. A malformed geometry
+            // entry is treated exactly like an absent monitor.
+            if (!isValidGeometry(layout[pos])) {
+                scheduleMissingMonitorClose(id, MISSING_MONITOR_GRACE_PERIOD);
                 continue;
             }
+
+            // The monitor is present again
+            cancelMissingMonitorClose(id);
 
             if (!monitorsInfos.rendered[id])
                 monitorsInfos.rendered[id] = {};
@@ -702,8 +1005,23 @@ angular.module('client').factory('guacManageMonitor', ['$injector',
 
     }
 
-    // Close additional monitors when window is unloaded
-    $window.addEventListener('unload', service.closeAllMonitors);
+    // Stop the position poll, close additional monitors, and close the
+    // broadcast channel when the window is unloaded, so neither the
+    // interval nor the channel handler outlives its window
+    function onWindowUnload() {
+        if (positionInterval) {
+            clearInterval(positionInterval);
+            positionInterval = null;
+        }
+        // Close the additional monitors first: closing each one notifies the
+        // others through the channel, which must still be open
+        service.closeAllMonitors();
+        if (broadcast) {
+            broadcast.close();
+            broadcast = null;
+        }
+    }
+    $window.addEventListener('unload', onWindowUnload);
 
     return service;
 
