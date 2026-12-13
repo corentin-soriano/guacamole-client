@@ -25,6 +25,7 @@ angular.module('client').factory('guacManageMonitor', ['$injector',
 
     // Required services
     const $window        = $injector.get('$window');
+    const $rootScope     = $injector.get('$rootScope');
     const guacFullscreen = $injector.get('guacFullscreen');
 
     /**
@@ -120,6 +121,69 @@ angular.module('client').factory('guacManageMonitor', ['$injector',
         details: {},
         rendered: {},
     };
+
+    /**
+     * How long, in milliseconds, a monitor may be missing from the layout
+     * reported by the server before its window is closed. While the remote
+     * desktop reconfigures its monitors, a layout can briefly omit a monitor
+     * that is still being set up; a monitor the remote desktop never creates
+     * is closed once this period has passed, even if no further layout
+     * update arrives.
+     *
+     * @type Number
+     */
+    const MISSING_MONITOR_GRACE_PERIOD = 5000;
+
+    /**
+     * How long, in milliseconds, a newly requested monitor may take to appear
+     * in the layout reported by the server before its window is closed. The
+     * server may refuse a monitor (for example because the combined desktop
+     * would be too large), in which case no layout including it ever arrives.
+     *
+     * @type Number
+     */
+    const NEW_MONITOR_GRACE_PERIOD = 10000;
+
+    /**
+     * Pending timers which close a monitor missing from the reported layout,
+     * by monitor id.
+     *
+     * @type Object.<String, Number>
+     */
+    const missingMonitorTimers = {};
+
+    /**
+     * Schedules the close of a monitor that is missing from the reported
+     * layout, unless a close is already pending for it.
+     *
+     * @param {String|Number} monitorId
+     *     The id of the monitor.
+     *
+     * @param {Number} delay
+     *     How long, in milliseconds, to wait before closing the monitor.
+     */
+    function scheduleMissingMonitorClose(monitorId, delay) {
+        if (!missingMonitorTimers[monitorId])
+            missingMonitorTimers[monitorId] = $window.setTimeout(
+                function closeMissingMonitor() {
+                    delete missingMonitorTimers[monitorId];
+                    service.closeMonitor(monitorId);
+                }, delay);
+    }
+
+    /**
+     * Cancels the pending close of a monitor that was missing from the
+     * reported layout, if any.
+     *
+     * @param {String|Number} monitorId
+     *     The id of the monitor.
+     */
+    function cancelMissingMonitorClose(monitorId) {
+        if (missingMonitorTimers[monitorId]) {
+            $window.clearTimeout(missingMonitorTimers[monitorId]);
+            delete missingMonitorTimers[monitorId];
+        }
+    }
 
     const service = {};
 
@@ -351,21 +415,45 @@ angular.module('client').factory('guacManageMonitor', ['$injector',
     };
 
     /**
+     * Get the maximum number of secondary monitors allowed.
+     *
+     * @returns {!number}
+     *     The maximum number of secondary monitors allowed.
+     */
+    service.getMaxSecondaryMonitors = function getMaxSecondaryMonitors() {
+        return maxSecondaryMonitors;
+    };
+
+    /**
      * Open an additional monitor window.
+     *
+     * @returns {!boolean}
+     *     true if the window was opened, false if the browser refused to
+     *     open it (for example because pop-ups are blocked).
      */
     service.addMonitor = function addMonitor() {
 
         // New monitor id
-        lastMonitorId++;
+        const monitorId = lastMonitorId + 1;
 
         // New window parameters. The channel id is carried in the URL so the
         // secondary window joins this connection's channel (and no other).
-        const windowUrl  = './#/secondaryMonitor/' + lastMonitorId + '/' + channelId;
-        const windowId   = 'monitor' + lastMonitorId;
+        // The window name is also scoped to the channel, so that monitor
+        // windows of two connections open in the same browser do not replace
+        // each other.
+        const windowUrl  = './#/secondaryMonitor/' + monitorId + '/' + channelId;
+        const windowId   = 'monitor-' + channelId + '-' + monitorId;
         const windowSize = 'width=800,height=600';
 
-        // Open new window
-        monitors[lastMonitorId] = $window.open(windowUrl, windowId, windowSize);
+        // Open new window. A blocked pop-up yields null, and must not take a
+        // monitor slot.
+        const monitorWindow = $window.open(windowUrl, windowId, windowSize);
+        if (!monitorWindow)
+            return false;
+
+        lastMonitorId = monitorId;
+        monitors[monitorId] = monitorWindow;
+        return true;
 
     };
 
@@ -381,6 +469,8 @@ angular.module('client').factory('guacManageMonitor', ['$injector',
         if (!monitors[monitorId])
             return;
 
+        cancelMissingMonitorClose(monitorId);
+
         // Close monitor
         if (!monitors[monitorId].closed)
             monitors[monitorId].close();
@@ -395,6 +485,11 @@ angular.module('client').factory('guacManageMonitor', ['$injector',
             top: 0,
             monitorId: monitorId,
         });
+
+        // The close may come from outside a digest (the window was closed by
+        // the user, or the monitor vanished from the layout); refresh the
+        // menu so the monitor count and add button reflect it
+        $rootScope.$evalAsync();
 
     }
 
@@ -446,8 +541,18 @@ angular.module('client').factory('guacManageMonitor', ['$injector',
             requestedClient.sendSize(0, 0, monitorPosition, 0);
 
         // Send new size to guacd
-        else
+        else {
+
+            // A new secondary monitor must appear in the layout reported by
+            // the server, which may refuse it
+            if (monitors[size.monitorId]
+                    && !monitorsInfos.rendered[size.monitorId])
+                scheduleMissingMonitorClose(size.monitorId,
+                        NEW_MONITOR_GRACE_PERIOD);
+
             sendAllSizes(requestedClient);
+
+        }
 
         // Push informations to all monitors
         service.pushBroadcastMessage('monitorsInfos', monitorsInfos);
@@ -455,31 +560,19 @@ angular.module('client').factory('guacManageMonitor', ['$injector',
     }
 
     /**
-     * Get the X offset of the current monitor. The X offset is the
-     * total width of all previous monitors.
+     * Get the X offset of the current monitor. The monitor displayed on the
+     * leftmost position (lowest left value) will have an offset of 0 and for
+     * other monitors, the offset is the left value of the monitor minus the left
+     * value of the leftmost monitor (lowest left offset).
+     * This is used to calculate the X offset to draw operations and mouse
+     * events.
      *
      * @return {number}
      *     The X offset of the current monitor, in pixels.
      */
     service.getOffsetX = function getOffsetX() {
-        const monitorId = service.monitorId;
-
-        if (monitorId === 0)
-            return 0;
-    
-        const thisPosition = monitorsInfos.map[monitorId];
-        let offsetX = 0;
-    
-        // Loop through all monitors to add their widths as offset if they
-        // are before the current monitor
-        for (const [id, pos] of Object.entries(monitorsInfos.map)) {
-            if (pos < thisPosition) {
-                const rendered = monitorsInfos.rendered[id];
-                if (rendered?.width) offsetX += rendered.width;
-            }
-        }
-
-        return offsetX;
+        const currentOffset = monitorsInfos.rendered[service.monitorId]?.left ?? 0;
+        return currentOffset - getLowestLeftOffset();
     }
 
     /**
@@ -527,23 +620,41 @@ angular.module('client').factory('guacManageMonitor', ['$injector',
      * top value of the monitor and the top value of the primary monitor.
      * This is used to calculate the Y offset to send to guacd.
      *
-     * @param {number} id
-     *     The id of the monitor.
+     * @param {number|string} id
+     *     The id of the monitor. Ids read back from the keys of
+     *     monitorsInfos.details are strings.
      * @param {number} top
      *     The top value of the monitor.
      *
      * @return {number}
-     *     The top offset of the monitor, in pixels.
+     *     The top offset of the monitor, in device pixels.
      */
     function getTopOffset(id, top) {
 
         const primaryMonitorId = 0;
 
         // If this is the primary monitor, return 0
-        if (id === primaryMonitorId)
+        if (Number(id) === primaryMonitorId)
             return 0;
 
-        return top - Math.abs(monitorsInfos.details[primaryMonitorId].top ?? 0);
+        // The primary's top may be negative (a display above the system's
+        // main display), so it is subtracted as is
+        const offset = top - (monitorsInfos.details[primaryMonitorId]?.top ?? 0);
+
+        // Window positions (screenX/screenY) are in CSS pixels, while the
+        // sizes sent with them are in device pixels
+        return Math.round(offset * getPixelDensity());
+    }
+
+    /**
+     * Get the ratio between device pixels and CSS pixels of this window,
+     * the factor already applied to the monitor sizes sent to guacd.
+     *
+     * @return {number}
+     *     The device pixel ratio, or 1 if unavailable.
+     */
+    function getPixelDensity() {
+        return $window.devicePixelRatio || 1;
     }
 
     /**
@@ -564,6 +675,26 @@ angular.module('client').factory('guacManageMonitor', ['$injector',
         }
 
         return lowestTopValue;
+    }
+
+    /**
+     * Get the lowest left value of all monitors. This is used to calculate the
+     * X offset of the current monitor.
+     *
+     * @return {number}
+     *     The lowest left value of all monitors, in pixels.
+     */
+    function getLowestLeftOffset() {
+        let lowestLeftValue = monitorsInfos.rendered[0]?.left ?? 0;
+
+        // Loop through all monitors to find the leftmost monitor
+        for (const [_, rendered] of Object.entries(monitorsInfos.rendered)) {
+            if (rendered?.left < lowestLeftValue) {
+                lowestLeftValue = rendered.left;
+            }
+        }
+
+        return lowestLeftValue;
     }
 
     /**
@@ -632,6 +763,17 @@ angular.module('client').factory('guacManageMonitor', ['$injector',
      * Trigger a resize event if the window position has changed.
      */
     function updatePosition() {
+
+        // Release monitors whose window is gone without having announced
+        // it (closed while unresponsive, crashed, or killed), so that their
+        // slot and their area of the remote display are freed
+        if (monitorType === "primary") {
+            for (const id of Object.keys(monitors)) {
+                if (monitors[id].closed)
+                    service.closeMonitor(id);
+            }
+        }
+
         if (!positionHasChanged() || !client)
             return;
 
@@ -667,12 +809,15 @@ angular.module('client').factory('guacManageMonitor', ['$injector',
 
         for (const [id, pos] of Object.entries(monitorsInfos.map)) {
 
-            // If the monitor is not in the layout, it is not known by
-            // guacd anymore, so we close it
+            // A monitor missing from the layout is closed only if it is still
+            // missing once the grace period has passed
             if (!layout[pos]) {
-                service.closeMonitor(id);
+                scheduleMissingMonitorClose(id, MISSING_MONITOR_GRACE_PERIOD);
                 continue;
             }
+
+            // The monitor is present again
+            cancelMissingMonitorClose(id);
 
             if (!monitorsInfos.rendered[id])
                 monitorsInfos.rendered[id] = {};
