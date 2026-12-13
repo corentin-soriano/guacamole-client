@@ -96,7 +96,9 @@ Guacamole.Mouse = function Mouse(element) {
     var MOUSE_BUTTONS = [
         Guacamole.Mouse.State.Buttons.LEFT,
         Guacamole.Mouse.State.Buttons.MIDDLE,
-        Guacamole.Mouse.State.Buttons.RIGHT
+        Guacamole.Mouse.State.Buttons.RIGHT,
+        Guacamole.Mouse.State.Buttons.BACK,
+        Guacamole.Mouse.State.Buttons.FORWARD
     ];
 
     /**
@@ -123,6 +125,17 @@ Guacamole.Mouse = function Mouse(element) {
         Guacamole.Event.DOMEvent.cancelEvent(e);
     }, false);
 
+    // Capture mouse events outside the display element when a button is
+    // pressed to allow drag and drop between multiple windows.
+    element.addEventListener("pointerdown", function(e) {
+        element.setPointerCapture(e.pointerId);
+    }, false);
+
+    // Stop capture when mouse button is released
+    element.addEventListener("pointerup", function(e) {
+        element.releasePointerCapture(e.pointerId);
+    }, false);
+
     element.addEventListener("mousemove", function(e) {
 
         // If ignoring events, decrement counter
@@ -145,8 +158,10 @@ Guacamole.Mouse = function Mouse(element) {
         }
 
         var button = MOUSE_BUTTONS[e.button];
-        if (button)
+        if (button) {
+            guac_mouse.move(Guacamole.Position.fromClientPosition(element, e.clientX, e.clientY), e);
             guac_mouse.press(button, e);
+        }
 
     }, false);
 
@@ -159,8 +174,10 @@ Guacamole.Mouse = function Mouse(element) {
         }
 
         var button = MOUSE_BUTTONS[e.button];
-        if (button)
+        if (button) {
+            guac_mouse.move(Guacamole.Position.fromClientPosition(element, e.clientX, e.clientY), e);
             guac_mouse.release(button, e);
+        }
 
     }, false);
 
@@ -227,7 +244,7 @@ Guacamole.Mouse = function Mouse(element) {
 
             // Repeatedly click the up button until insufficient delta remains
             do {
-                guac_mouse.click(Guacamole.Mouse.State.Buttons.UP);
+                guac_mouse.click(Guacamole.Mouse.State.Buttons.UP, e);
                 scroll_delta += guac_mouse.scrollThreshold;
             } while (scroll_delta <= -guac_mouse.scrollThreshold);
 
@@ -241,7 +258,7 @@ Guacamole.Mouse = function Mouse(element) {
 
             // Repeatedly click the down button until insufficient delta remains
             do {
-                guac_mouse.click(Guacamole.Mouse.State.Buttons.DOWN);
+                guac_mouse.click(Guacamole.Mouse.State.Buttons.DOWN, e);
                 scroll_delta -= guac_mouse.scrollThreshold;
             } while (scroll_delta >= guac_mouse.scrollThreshold);
 
@@ -450,6 +467,22 @@ Guacamole.Mouse.State = function State(template) {
      */
     this.down = template.down || false;
 
+    /**
+     * Whether the back mouse button (DOM button 3) is currently pressed.
+     *
+     * @type {!boolean}
+     * @default false
+     */
+    this.back = template.back || false;
+
+    /**
+     * Whether the forward mouse button (DOM button 4) is currently pressed.
+     *
+     * @type {!boolean}
+     * @default false
+     */
+    this.forward = template.forward || false;
+
 };
 
 /**
@@ -506,7 +539,25 @@ Guacamole.Mouse.State.Buttons = {
      * @constant
      * @type {!string}
      */
-    DOWN : 'down'
+    DOWN : 'down',
+
+    /**
+     * The name of the {@link Guacamole.Mouse.State} property representing the
+     * back mouse button.
+     *
+     * @constant
+     * @type {!string}
+     */
+    BACK : 'back',
+
+    /**
+     * The name of the {@link Guacamole.Mouse.State} property representing the
+     * forward mouse button.
+     *
+     * @constant
+     * @type {!string}
+     */
+    FORWARD : 'forward'
 
 };
 
@@ -542,10 +593,28 @@ Guacamole.Mouse.Event = function MouseEvent(type, state, events) {
 
     /**
      * The current mouse state at the time this event was fired.
+     * The state object is cloned so as not to be affected by subsequent events
+     * that will have their own dedicated Guacamole.Mouse.Event instance.
      *
      * @type {!Guacamole.Mouse.State}
      */
-    this.state = state;
+    this.state = { ...state };
+
+    /**
+     * The first DOM event related to this event, if any.
+     *
+     * @private
+     * @type {Event}
+     */
+    var firstRelatedEvent = Array.isArray(events) ? events[0] : events;
+
+    /**
+     * The state of all keyboard modifiers at the time this event was
+     * received.
+     *
+     * @type {!Guacamole.Keyboard.ModifierState}
+     */
+    this.modifiers = Guacamole.Keyboard.ModifierState.fromEvent(firstRelatedEvent || {});
 
     /**
      * @inheritdoc

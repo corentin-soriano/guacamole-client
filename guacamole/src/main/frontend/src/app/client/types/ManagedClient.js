@@ -52,6 +52,7 @@ angular.module('client').factory('ManagedClient', ['$rootScope', '$injector',
     const guacAudio               = $injector.get('guacAudio');
     const guacHistory             = $injector.get('guacHistory');
     const guacImage               = $injector.get('guacImage');
+    const guacManageMonitor       = $injector.get('guacManageMonitor');
     const guacVideo               = $injector.get('guacVideo');
 
     /**
@@ -61,6 +62,15 @@ angular.module('client').factory('ManagedClient', ['$rootScope', '$injector',
      * @type Number
      */
     var THUMBNAIL_UPDATE_FREQUENCY = 5000;
+
+    /**
+     * The name of the pipe stream used to send out-of-band serial control
+     * commands (break, DTR, RTS) to the guacd serial protocol module.
+     *
+     * @constant
+     * @type String
+     */
+    var SERIAL_CONTROL_PIPE_NAME = 'serial-control';
 
     /**
      * A deferred pipe stream, that has yet to be consumed, as well as all
@@ -647,7 +657,9 @@ angular.module('client').factory('ManagedClient', ['$rootScope', '$injector',
             reader.onend = function textComplete() {
                 ManagedArgument.getInstance(managedClient, name, value).then(function argumentIsMutable(argument) {
                     managedClient.arguments[name] = argument;
-                }, function ignoreImmutableArguments() {});
+                }, function immutableArguments() {
+                    managedClient.arguments[name] = value;
+                });
             };
 
         };
@@ -725,6 +737,23 @@ angular.module('client').factory('ManagedClient', ['$rootScope', '$injector',
                     managedClient.requiredParameters[name] = '';
                 });
             });
+        };
+        
+        // Update display on other monitors
+        client.ondisplayupdate = async function displayUpdate(opcode, parameters) {
+
+            // Skip if no other monitor
+            if (guacManageMonitor.getMonitorCount() <= 1)
+                return;
+
+            const handler = {
+                'opcode': opcode,
+                'parameters': parameters,
+            };
+
+            // Send handler
+            guacManageMonitor.pushBroadcastMessage('handler', handler);
+
         };
 
         // Manage the client display
@@ -932,6 +961,48 @@ angular.module('client').factory('ManagedClient', ['$rootScope', '$injector',
             writer.sendText(value);
             writer.sendEnd();
         });
+    };
+
+    /**
+     * Sends the given out-of-band control command (e.g. "break", "dtr-on",
+     * "rts-off") to the serial device associated with the given
+     * ManagedClient, over the dedicated "serial-control" pipe stream. Has no
+     * effect if the connection is not yet established, or if the connection
+     * is not using the serial protocol.
+     *
+     * @param {ManagedClient} managedClient
+     *     The ManagedClient of the serial connection to send the command to.
+     *
+     * @param {String} command
+     *     The literal text command to send.
+     */
+    ManagedClient.sendSerialControl = function sendSerialControl(managedClient, command) {
+
+        // Serial control commands are only meaningful for an established
+        // serial connection
+        if (managedClient.protocol !== 'serial'
+                || managedClient.clientState.connectionState
+                    !== ManagedClientState.ConnectionState.CONNECTED)
+            return;
+
+        var stream = managedClient.client.createPipeStream('text/plain', SERIAL_CONTROL_PIPE_NAME);
+        var writer = new Guacamole.StringWriter(stream);
+        writer.sendText(command);
+        writer.sendEnd();
+
+    };
+
+    /**
+     * Sends an out-of-band break signal to the serial device associated with
+     * the given ManagedClient. Convenience wrapper around
+     * ManagedClient.sendSerialControl().
+     *
+     * @param {ManagedClient} managedClient
+     *     The ManagedClient of the serial connection to send the break
+     *     signal to.
+     */
+    ManagedClient.sendSerialBreak = function sendSerialBreak(managedClient) {
+        ManagedClient.sendSerialControl(managedClient, 'break');
     };
 
     /**

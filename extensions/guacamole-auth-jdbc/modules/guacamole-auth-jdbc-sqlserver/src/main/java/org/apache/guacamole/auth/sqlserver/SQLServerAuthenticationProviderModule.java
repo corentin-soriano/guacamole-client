@@ -27,6 +27,7 @@ import java.util.Properties;
 import org.apache.guacamole.GuacamoleException;
 import org.apache.guacamole.auth.sqlserver.conf.SQLServerDriver;
 import org.apache.guacamole.auth.sqlserver.conf.SQLServerEnvironment;
+import org.apache.guacamole.auth.sqlserver.conf.SQLServerGuacamoleProperties;
 import org.apache.guacamole.properties.CaseSensitivity;
 import org.mybatis.guice.datasource.helper.JdbcHelper;
 import org.slf4j.Logger;
@@ -81,6 +82,32 @@ public class SQLServerAuthenticationProviderModule implements Module {
         myBatisProperties.setProperty("JDBC.autoCommit", "false");
         myBatisProperties.setProperty("mybatis.pooled.pingEnabled", "true");
         myBatisProperties.setProperty("mybatis.pooled.pingQuery", "SELECT 1");
+
+        // Override MyBatis connection pool defaults only where configured
+        Integer poolMaxActive = environment.getSQLServerPoolMaxActive();
+        if (poolMaxActive != null) {
+
+            // A pool without any active connections cannot serve queries
+            if (poolMaxActive < 1)
+                LOGGER.warn("Ignoring \"{}\" value of {}, as it must be at "
+                        + "least 1. The default will be used instead.",
+                        SQLServerGuacamoleProperties.SQLSERVER_POOL_MAX_ACTIVE.getName(), poolMaxActive);
+
+            else
+                myBatisProperties.setProperty("mybatis.pooled.maximumActiveConnections",
+                        poolMaxActive.toString());
+
+        }
+
+        Integer poolMaxIdle = environment.getSQLServerPoolMaxIdle();
+        if (poolMaxIdle != null)
+            myBatisProperties.setProperty("mybatis.pooled.maximumIdleConnections",
+                    poolMaxIdle.toString());
+
+        Integer poolPingNotUsedFor = environment.getSQLServerPoolPingNotUsedFor();
+        if (poolPingNotUsedFor != null)
+            myBatisProperties.setProperty("mybatis.pooled.pingConnectionsNotUsedFor",
+                    poolPingNotUsedFor.toString());
 
         // Use UTF-8 in database
         driverProperties.setProperty("characterEncoding", "UTF-8");

@@ -109,6 +109,16 @@
                     </div>
                 </div>
 
+                <!-- Multi monitor -->
+                <div class="menu-section" id="multi-monitor" ng-if="showAddMonitor()">
+                    <h3>{{'CLIENT.SECTION_HEADER_MULTI_MONITOR' | translate}}</h3>
+                    <div class="content">
+                        <div class="add-monitor" ng-class="{'disabled': disableAddMonitor}" ng-click="addMonitor()">
+                             {{'CLIENT.ACTION_ADD_MONITOR' | translate}}
+                        </div>
+                    </div>
+                </div>
+
                 <!-- Devices -->
                 <div class="menu-section" id="devices" ng-if="focusedClient.filesystems.length">
                     <h3>{{'CLIENT.SECTION_HEADER_DEVICES' | translate}}</h3>
@@ -126,6 +136,19 @@
                                model="menu.connectionParameters"
                                client="focusedClient"
                                model-only="true"></guac-form>
+                </div>
+
+                <!-- Serial console controls -->
+                <div class="menu-section" id="serial-settings" ng-if="focusedClient.protocol === 'serial'">
+                    <h3>{{'CLIENT.SECTION_HEADER_SERIAL' | translate}}</h3>
+                    <div class="content">
+                        <p class="description">{{'CLIENT.HELP_SERIAL' | translate}}</p>
+                        <button ng-click="sendSerialBreak()">{{'CLIENT.SERIAL_ACTION_SEND_BREAK' | translate}}</button>
+                        <button ng-click="sendSerialControl('dtr-on')">{{'CLIENT.SERIAL_ACTION_DTR_ON' | translate}}</button>
+                        <button ng-click="sendSerialControl('dtr-off')">{{'CLIENT.SERIAL_ACTION_DTR_OFF' | translate}}</button>
+                        <button ng-click="sendSerialControl('rts-on')">{{'CLIENT.SERIAL_ACTION_RTS_ON' | translate}}</button>
+                        <button ng-click="sendSerialControl('rts-off')">{{'CLIENT.SERIAL_ACTION_RTS_OFF' | translate}}</button>
+                    </div>
                 </div>
 
                 <!-- Input method -->

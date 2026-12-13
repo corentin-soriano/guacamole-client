@@ -26,13 +26,21 @@ import java.io.File;
 import java.util.Properties;
 import org.apache.guacamole.GuacamoleException;
 import org.apache.guacamole.auth.postgresql.conf.PostgreSQLEnvironment;
+import org.apache.guacamole.auth.postgresql.conf.PostgreSQLGuacamoleProperties;
 import org.apache.guacamole.auth.postgresql.conf.PostgreSQLSSLMode;
 import org.mybatis.guice.datasource.helper.JdbcHelper;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Guice module which configures PostgreSQL-specific injections.
  */
 public class PostgreSQLAuthenticationProviderModule implements Module {
+
+    /**
+     * Logger for this class.
+     */
+    private static final Logger LOGGER = LoggerFactory.getLogger(PostgreSQLAuthenticationProviderModule.class);
 
     /**
      * MyBatis-specific configuration properties.
@@ -67,6 +75,32 @@ public class PostgreSQLAuthenticationProviderModule implements Module {
         myBatisProperties.setProperty("JDBC.autoCommit", "false");
         myBatisProperties.setProperty("mybatis.pooled.pingEnabled", "true");
         myBatisProperties.setProperty("mybatis.pooled.pingQuery", "SELECT 1");
+
+        // Override MyBatis connection pool defaults only where configured
+        Integer poolMaxActive = environment.getPostgreSQLPoolMaxActive();
+        if (poolMaxActive != null) {
+
+            // A pool without any active connections cannot serve queries
+            if (poolMaxActive < 1)
+                LOGGER.warn("Ignoring \"{}\" value of {}, as it must be at "
+                        + "least 1. The default will be used instead.",
+                        PostgreSQLGuacamoleProperties.POSTGRESQL_POOL_MAX_ACTIVE.getName(), poolMaxActive);
+
+            else
+                myBatisProperties.setProperty("mybatis.pooled.maximumActiveConnections",
+                        poolMaxActive.toString());
+
+        }
+
+        Integer poolMaxIdle = environment.getPostgreSQLPoolMaxIdle();
+        if (poolMaxIdle != null)
+            myBatisProperties.setProperty("mybatis.pooled.maximumIdleConnections",
+                    poolMaxIdle.toString());
+
+        Integer poolPingNotUsedFor = environment.getPostgreSQLPoolPingNotUsedFor();
+        if (poolPingNotUsedFor != null)
+            myBatisProperties.setProperty("mybatis.pooled.pingConnectionsNotUsedFor",
+                    poolPingNotUsedFor.toString());
 
         // Only set if > 0. Underlying backend does not take 0 as not-set.
         int defaultStatementTimeout = environment.getPostgreSQLDefaultStatementTimeout();
